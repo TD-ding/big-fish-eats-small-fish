@@ -218,8 +218,6 @@ const CFG = {
   DEATH_FADE_SPEED: 0.025,
   DEATH_SHAKE_MAX: 12,
   DEATH_SHAKE_DECAY: 0.92,
-  // 键盘
-  KEYBOARD_SPEED: 5,
   // 触控偏移
   TOUCH_OFFSET_Y: -80,
   // 冲刺
@@ -278,6 +276,7 @@ let difficultyLevel = 0;
 let lastDifficultyTime = 0;
 let currentSpawnInterval = SPAWN_INTERVAL;
 let currentMaxFish = MAX_AI_FISH;
+let deathGameTime = 0;
 
 // ── 工具函数 ──
 function rand(a, b) { return a + Math.random() * (b - a); }
@@ -640,8 +639,9 @@ function updatePlayer(ds) {
     kbDx /= kbMag;
     kbDy /= kbMag;
     const maxSpeed = (CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE) * dashMult;
-    player.vx = lerp(player.vx, kbDx * CFG.KEYBOARD_SPEED * dashMult, 0.15 * ds);
-    player.vy = lerp(player.vy, kbDy * CFG.KEYBOARD_SPEED * dashMult, 0.15 * ds);
+    const kbSpeed = maxSpeed;
+    player.vx = lerp(player.vx, kbDx * kbSpeed, 0.15 * ds);
+    player.vy = lerp(player.vy, kbDy * kbSpeed, 0.15 * ds);
     const spd = Math.hypot(player.vx, player.vy);
     if (spd > maxSpeed) { player.vx *= maxSpeed / spd; player.vy *= maxSpeed / spd; }
   } else {
@@ -685,7 +685,7 @@ function checkCollisions() {
         // Combo system
         comboCount++;
         comboTimer = CFG.COMBO_WINDOW;
-        const comboMult = 1 + Math.min(comboCount - 1, CFG.COMBO_MAX_MULT / CFG.COMBO_MULT_STEP - 1) * CFG.COMBO_MULT_STEP;
+        const comboMult = Math.min(1 + (comboCount - 1) * CFG.COMBO_MULT_STEP, CFG.COMBO_MAX_MULT);
         const pts = Math.ceil(f.size * CFG.SCORE_MULT * comboMult);
         score += pts;
         exp += pts;
@@ -697,8 +697,10 @@ function checkCollisions() {
 
         fishes[i] = fishes[fishes.length - 1];
         fishes.pop();
+        i++; // re-check the fish swapped into this position
       } else if (f.size > player.size * CFG.DEATH_RATIO && invincibleTimer <= 0) {
         player.alive = false;
+        deathGameTime = gameTime;
         spawnEatParticles(player.x, player.y, PLAYER_COLOR);
         deathShake = CFG.DEATH_SHAKE_MAX;
         deathFade = 0;
@@ -848,7 +850,7 @@ function showGameOver() {
   $overlay.classList.remove('hidden');
   $subtitle.textContent = '游戏结束';
   $stats.innerHTML =
-    `最终分数: <b>${score}</b><br>达到等级: <b>${level}</b><br>最终体型: <b>${Math.round(player.size)}</b><br>存活时间: <b>${Math.floor(gameTime / 1000)}秒</b>`;
+    `最终分数: <b>${score}</b><br>达到等级: <b>${level}</b><br>最终体型: <b>${Math.round(player.size)}</b><br>存活时间: <b>${Math.floor(deathGameTime / 1000)}秒</b>`;
   $btn.textContent = '再来一局';
 }
 
@@ -973,6 +975,7 @@ function initGame() {
   particles = [];
   floatTexts = [];
   deathFade = 0; deathShake = 0; deathTimer = 0;
+  deathGameTime = 0;
   dashTimer = 0; dashCooldown = 0;
   invincibleTimer = 0;
   comboCount = 0; comboTimer = 0;
@@ -1003,6 +1006,9 @@ window.addEventListener('touchstart', e => {
 }, { passive: true });
 window.addEventListener('keydown', e => {
   keys[e.code] = true;
+  if (e.code === 'Space' || e.code === 'Escape' || e.code.startsWith('Arrow')) {
+    e.preventDefault();
+  }
   if ((e.code === 'Escape' || e.code === 'KeyP') && gameRunning && !gameOver) {
     gamePaused = !gamePaused;
     if (gamePaused) {
@@ -1014,7 +1020,6 @@ window.addEventListener('keydown', e => {
   if (e.code === 'Space' && dashCooldown <= 0 && gameRunning && !gameOver && !gamePaused) {
     dashTimer = CFG.DASH_DURATION;
     dashCooldown = CFG.DASH_COOLDOWN;
-    e.preventDefault();
   }
 });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
