@@ -47,6 +47,16 @@ canvas { display: block; }
 }
 #screen-overlay button:hover { transform: scale(1.05); box-shadow: 0 6px 30px rgba(0,200,200,0.5); }
 #screen-overlay .hint { color: #668; font-size: 13px; margin-top: 16px; }
+#pause-overlay {
+  position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  z-index: 15; background: rgba(5,15,30,0.6);
+  pointer-events: none;
+  opacity: 0; transition: opacity 0.2s;
+}
+#pause-overlay.visible { opacity: 1; }
+#pause-overlay span { color: #fff; font-size: 36px; text-shadow: 0 2px 12px rgba(0,200,255,0.4); }
+#pause-overlay small { color: #7fdbff; font-size: 14px; margin-top: 12px; }
 </style>
 </head>
 <body>
@@ -64,7 +74,11 @@ canvas { display: block; }
   <h2 id="overlay-subtitle">生存 · 成长 · 称霸海洋</h2>
   <div class="stats" id="overlay-stats"></div>
   <button id="overlay-btn">开始游戏</button>
-  <div class="hint">鼠标控制方向 · 吃比你小的鱼 · 躲避大鱼</div>
+  <div class="hint">鼠标/WASD控制方向 · 吃比你小的鱼 · 躲避大鱼 · ESC暂停</div>
+</div>
+<div id="pause-overlay">
+  <span>暂停</span>
+  <small>按 ESC 或 P 继续</small>
 </div>
 
 <script>
@@ -195,6 +209,19 @@ const CFG = {
   // 物理
   BASE_DT: 16.667,
   MAX_DT: 50,
+  // 飘字
+  FLOAT_TEXT_RISE: 1.2,
+  FLOAT_TEXT_DECAY: 0.018,
+  FLOAT_TEXT_FONT_MIN: 14,
+  FLOAT_TEXT_FONT_SCALE: 0.4,
+  // 死亡过渡
+  DEATH_FADE_SPEED: 0.025,
+  DEATH_SHAKE_MAX: 12,
+  DEATH_SHAKE_DECAY: 0.92,
+  // 键盘
+  KEYBOARD_SPEED: 5,
+  // 触控偏移
+  TOUCH_OFFSET_Y: -80,
 };
 
 // ── 缓存 DOM ──
@@ -207,6 +234,7 @@ const $subtitle = document.getElementById('overlay-subtitle');
 const $stats = document.getElementById('overlay-stats');
 const $btn = document.getElementById('overlay-btn');
 $btn.addEventListener('click', startGame);
+const $pauseOverlay = document.getElementById('pause-overlay');
 
 // ── 全局状态 ──
 const canvas = document.getElementById('gameCanvas');
@@ -214,12 +242,17 @@ const ctx = canvas.getContext('2d');
 let W, H;
 let player, fishes, bubbles, particles;
 let score, level, exp, gameTime;
-let gameRunning, gameOver;
+let gameRunning, gameOver, gamePaused;
 let mouseX, mouseY;
 let lastSpawn = 0;
 let bgLightRays, bgSeaweed;
 let bgOceanGrad, bgFloorGrad;
 let loopTimestamp = 0;
+let floatTexts = [];
+let deathFade = 0;
+let deathShake = 0;
+let deathTimer = 0;
+const keys = {};
 
 // ── 工具函数 ──
 function rand(a, b) { return a + Math.random() * (b - a); }
@@ -448,6 +481,38 @@ function drawParticles() {
   }
 }
 
+// ── 飘字 ──
+function spawnFloatText(x, y, text) {
+  floatTexts.push({ x, y, text, life: 1 });
+}
+
+function updateFloatTexts(ds) {
+  for (let i = floatTexts.length - 1; i >= 0; i--) {
+    const ft = floatTexts[i];
+    ft.y -= CFG.FLOAT_TEXT_RISE * ds;
+    ft.life -= CFG.FLOAT_TEXT_DECAY * ds;
+    if (ft.life <= 0) {
+      floatTexts[i] = floatTexts[floatTexts.length - 1];
+      floatTexts.pop();
+    }
+  }
+}
+
+function drawFloatTexts() {
+  for (const ft of floatTexts) {
+    ctx.save();
+    ctx.globalAlpha = clamp(ft.life, 0, 1);
+    ctx.fillStyle = '#ffeb3b';
+    ctx.font = `bold ${Math.max(CFG.FLOAT_TEXT_FONT_MIN, player.size * CFG.FLOAT_TEXT_FONT_SCALE)}px Microsoft YaHei`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.5)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(ft.text, ft.x, ft.y);
+    ctx.restore();
+  }
+}
+
 // ── AI 逻辑 ──
 function updateAI(f, ds) {
   f.turnAccum += ds * CFG.BASE_DT;
@@ -519,19 +584,38 @@ function updateAI(f, ds) {
 // ── 玩家 ──
 function updatePlayer(ds) {
   if (!player.alive) return;
-  const dx = mouseX - player.x;
-  const dy = mouseY - player.y;
-  const d = Math.hypot(dx, dy);
-  if (d > CFG.PLAYER_DEAD_ZONE) {
-    const accel = clamp(d * CFG.PLAYER_ACCEL_SCALE, CFG.PLAYER_ACCEL_MIN, CFG.PLAYER_ACCEL_MAX) * ds;
+
+  let kbDx = 0, kbDy = 0;
+  if (keys['KeyW'] || keys['ArrowUp']) kbDy = -1;
+  if (keys['KeyS'] || keys['ArrowDown']) kbDy = 1;
+  if (keys['KeyA'] || keys['ArrowLeft']) kbDx = -1;
+  if (keys['KeyD'] || keys['ArrowRight']) kbDx = 1;
+
+  const usingKeyboard = kbDx !== 0 || kbDy !== 0;
+  if (usingKeyboard) {
+    const kbMag = Math.hypot(kbDx, kbDy) || 1;
+    kbDx /= kbMag;
+    kbDy /= kbMag;
     const maxSpeed = CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE;
-    const targetVx = (dx / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
-    const targetVy = (dy / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
-    player.vx = lerp(player.vx, targetVx, accel);
-    player.vy = lerp(player.vy, targetVy, accel);
+    player.vx = lerp(player.vx, kbDx * CFG.KEYBOARD_SPEED, 0.15 * ds);
+    player.vy = lerp(player.vy, kbDy * CFG.KEYBOARD_SPEED, 0.15 * ds);
+    const spd = Math.hypot(player.vx, player.vy);
+    if (spd > maxSpeed) { player.vx *= maxSpeed / spd; player.vy *= maxSpeed / spd; }
   } else {
-    player.vx *= Math.pow(CFG.PLAYER_BRAKE, ds);
-    player.vy *= Math.pow(CFG.PLAYER_BRAKE, ds);
+    const dx = mouseX - player.x;
+    const dy = mouseY - player.y;
+    const d = Math.hypot(dx, dy);
+    if (d > CFG.PLAYER_DEAD_ZONE) {
+      const accel = clamp(d * CFG.PLAYER_ACCEL_SCALE, CFG.PLAYER_ACCEL_MIN, CFG.PLAYER_ACCEL_MAX) * ds;
+      const maxSpeed = CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE;
+      const targetVx = (dx / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
+      const targetVy = (dy / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
+      player.vx = lerp(player.vx, targetVx, accel);
+      player.vy = lerp(player.vy, targetVy, accel);
+    } else {
+      player.vx *= Math.pow(CFG.PLAYER_BRAKE, ds);
+      player.vy *= Math.pow(CFG.PLAYER_BRAKE, ds);
+    }
   }
   player.x += player.vx * ds;
   player.y += player.vy * ds;
@@ -558,6 +642,7 @@ function checkCollisions() {
         const pts = Math.ceil(f.size * CFG.SCORE_MULT);
         score += pts;
         exp += pts;
+        spawnFloatText(f.x, f.y - f.size, '+' + pts);
 
         player.size += f.size * CFG.GROWTH_RATE;
         checkLevelUp();
@@ -567,8 +652,9 @@ function checkCollisions() {
       } else if (f.size > player.size * CFG.DEATH_RATIO) {
         player.alive = false;
         spawnEatParticles(player.x, player.y, PLAYER_COLOR);
-        gameOver = true;
-        showGameOver();
+        deathShake = CFG.DEATH_SHAKE_MAX;
+        deathFade = 0;
+        deathTimer = 1;
         return;
       }
     }
@@ -744,11 +830,28 @@ function update(dt) {
 
   updateBubbles(ds);
   updateParticles(ds);
+  updateFloatTexts(ds);
   updateHUD();
+
+  // Death transition
+  if (deathTimer > 0) {
+    deathTimer -= CFG.DEATH_FADE_SPEED * ds;
+    deathFade = clamp(1 - deathTimer, 0, 1);
+    deathShake *= Math.pow(CFG.DEATH_SHAKE_DECAY, ds);
+    if (deathTimer <= 0) {
+      gameOver = true;
+      showGameOver();
+    }
+  }
 }
 
 // ── 渲染（纯绘制，无状态变更） ──
 function draw() {
+  ctx.save();
+  if (deathShake > 0.5) {
+    ctx.translate(rand(-deathShake, deathShake), rand(-deathShake, deathShake));
+  }
+
   drawBackground();
   drawBubbles();
 
@@ -759,6 +862,14 @@ function draw() {
 
   drawDangerIndicators();
   drawParticles();
+  drawFloatTexts();
+
+  ctx.restore();
+
+  if (deathFade > 0) {
+    ctx.fillStyle = `rgba(5,15,30,${deathFade * 0.7})`;
+    ctx.fillRect(0, 0, W, H);
+  }
 }
 
 // ── 主循环 ──
@@ -769,7 +880,7 @@ function gameLoop(timestamp) {
   lastTime = timestamp;
   loopTimestamp = timestamp;
 
-  if (gameRunning && !gameOver) {
+  if (gameRunning && !gameOver && !gamePaused) {
     update(dt);
   }
 
@@ -785,14 +896,17 @@ function resize() {
 
 function initGame() {
   score = 0; level = 1; exp = 0; gameTime = 0;
-  gameOver = false;
+  gameOver = false; gamePaused = false;
   player = createFish(W / 2, H / 2, 20, PLAYER_COLOR, true);
   player.dir = 1;
   fishes = [];
   bubbles = [];
   particles = [];
+  floatTexts = [];
+  deathFade = 0; deathShake = 0; deathTimer = 0;
   for (let i = 0; i < CFG.BUBBLE_COUNT; i++) spawnBubble();
   lastSpawn = 0;
+  $pauseOverlay.classList.remove('visible');
 }
 
 function startGame() {
@@ -806,12 +920,24 @@ window.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clien
 window.addEventListener('touchmove', e => {
   e.preventDefault();
   mouseX = e.touches[0].clientX;
-  mouseY = e.touches[0].clientY;
+  mouseY = e.touches[0].clientY + CFG.TOUCH_OFFSET_Y;
 }, { passive: false });
 window.addEventListener('touchstart', e => {
   mouseX = e.touches[0].clientX;
-  mouseY = e.touches[0].clientY;
+  mouseY = e.touches[0].clientY + CFG.TOUCH_OFFSET_Y;
 }, { passive: true });
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if ((e.code === 'Escape' || e.code === 'KeyP') && gameRunning && !gameOver) {
+    gamePaused = !gamePaused;
+    if (gamePaused) {
+      $pauseOverlay.classList.add('visible');
+    } else {
+      $pauseOverlay.classList.remove('visible');
+    }
+  }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
 
 resize();
 mouseX = W / 2;
