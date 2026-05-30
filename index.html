@@ -74,7 +74,7 @@ canvas { display: block; }
   <h2 id="overlay-subtitle">生存 · 成长 · 称霸海洋</h2>
   <div class="stats" id="overlay-stats"></div>
   <button id="overlay-btn">开始游戏</button>
-  <div class="hint">鼠标/WASD控制方向 · 吃比你小的鱼 · 躲避大鱼 · ESC暂停</div>
+  <div class="hint">鼠标/WASD控制 · 空格冲刺 · 吃比你小的鱼 · 躲避大鱼 · ESC暂停</div>
 </div>
 <div id="pause-overlay">
   <span>暂停</span>
@@ -222,6 +222,22 @@ const CFG = {
   KEYBOARD_SPEED: 5,
   // 触控偏移
   TOUCH_OFFSET_Y: -80,
+  // 冲刺
+  DASH_SPEED_MULT: 2.5,
+  DASH_DURATION: 200,
+  DASH_COOLDOWN: 2000,
+  // 升级无敌
+  INVINCIBLE_DURATION: 1500,
+  // 连击
+  COMBO_WINDOW: 1200,
+  COMBO_MULT_STEP: 0.5,
+  COMBO_MAX_MULT: 3,
+  // 难度递增
+  DIFFICULTY_INTERVAL: 30000,
+  DIFFICULTY_SPAWN_RATE: 0.9,
+  DIFFICULTY_BIG_MULT: 0.05,
+  DIFFICULTY_SPEED_MULT: 0.05,
+  DIFFICULTY_MAX_FISH: 60,
 };
 
 // ── 缓存 DOM ──
@@ -253,6 +269,15 @@ let deathFade = 0;
 let deathShake = 0;
 let deathTimer = 0;
 const keys = {};
+let dashTimer = 0;
+let dashCooldown = 0;
+let invincibleTimer = 0;
+let comboCount = 0;
+let comboTimer = 0;
+let difficultyLevel = 0;
+let lastDifficultyTime = 0;
+let currentSpawnInterval = SPAWN_INTERVAL;
+let currentMaxFish = MAX_AI_FISH;
 
 // ── 工具函数 ──
 function rand(a, b) { return a + Math.random() * (b - a); }
@@ -393,8 +418,18 @@ function drawFish(f) {
 
   // Player glow
   if (f.isPlayer) {
-    ctx.strokeStyle = 'rgba(0,229,255,0.35)';
-    ctx.lineWidth = 2;
+    let glowColor = 'rgba(0,229,255,0.35)';
+    let glowWidth = 2;
+    if (invincibleTimer > 0) {
+      const flash = Math.sin(loopTimestamp * 0.015) > 0;
+      glowColor = flash ? 'rgba(118,255,3,0.6)' : 'rgba(0,229,255,0.35)';
+      glowWidth = 3;
+    } else if (dashTimer > 0) {
+      glowColor = 'rgba(255,200,0,0.5)';
+      glowWidth = 3;
+    }
+    ctx.strokeStyle = glowColor;
+    ctx.lineWidth = glowWidth;
     ctx.beginPath();
     ctx.ellipse(0, 0, bodyW / 2 + CFG.GLOW_PAD, bodyH / 2 + CFG.GLOW_PAD, 0, 0, Math.PI * 2);
     ctx.stroke();
@@ -585,6 +620,14 @@ function updateAI(f, ds) {
 function updatePlayer(ds) {
   if (!player.alive) return;
 
+  // Dash: speed burst in current direction
+  const dashMult = dashTimer > 0 ? CFG.DASH_SPEED_MULT : 1;
+  if (dashTimer > 0) dashTimer -= ds * CFG.BASE_DT;
+  if (dashCooldown > 0) dashCooldown -= ds * CFG.BASE_DT;
+
+  // Invincibility countdown
+  if (invincibleTimer > 0) invincibleTimer -= ds * CFG.BASE_DT;
+
   let kbDx = 0, kbDy = 0;
   if (keys['KeyW'] || keys['ArrowUp']) kbDy = -1;
   if (keys['KeyS'] || keys['ArrowDown']) kbDy = 1;
@@ -596,9 +639,9 @@ function updatePlayer(ds) {
     const kbMag = Math.hypot(kbDx, kbDy) || 1;
     kbDx /= kbMag;
     kbDy /= kbMag;
-    const maxSpeed = CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE;
-    player.vx = lerp(player.vx, kbDx * CFG.KEYBOARD_SPEED, 0.15 * ds);
-    player.vy = lerp(player.vy, kbDy * CFG.KEYBOARD_SPEED, 0.15 * ds);
+    const maxSpeed = (CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE) * dashMult;
+    player.vx = lerp(player.vx, kbDx * CFG.KEYBOARD_SPEED * dashMult, 0.15 * ds);
+    player.vy = lerp(player.vy, kbDy * CFG.KEYBOARD_SPEED * dashMult, 0.15 * ds);
     const spd = Math.hypot(player.vx, player.vy);
     if (spd > maxSpeed) { player.vx *= maxSpeed / spd; player.vy *= maxSpeed / spd; }
   } else {
@@ -607,7 +650,7 @@ function updatePlayer(ds) {
     const d = Math.hypot(dx, dy);
     if (d > CFG.PLAYER_DEAD_ZONE) {
       const accel = clamp(d * CFG.PLAYER_ACCEL_SCALE, CFG.PLAYER_ACCEL_MIN, CFG.PLAYER_ACCEL_MAX) * ds;
-      const maxSpeed = CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE;
+      const maxSpeed = (CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE) * dashMult;
       const targetVx = (dx / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
       const targetVy = (dy / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
       player.vx = lerp(player.vx, targetVx, accel);
@@ -639,17 +682,22 @@ function checkCollisions() {
         f.alive = false;
         spawnEatParticles(f.x, f.y, f.color);
 
-        const pts = Math.ceil(f.size * CFG.SCORE_MULT);
+        // Combo system
+        comboCount++;
+        comboTimer = CFG.COMBO_WINDOW;
+        const comboMult = 1 + Math.min(comboCount - 1, CFG.COMBO_MAX_MULT / CFG.COMBO_MULT_STEP - 1) * CFG.COMBO_MULT_STEP;
+        const pts = Math.ceil(f.size * CFG.SCORE_MULT * comboMult);
         score += pts;
         exp += pts;
-        spawnFloatText(f.x, f.y - f.size, '+' + pts);
+        const comboLabel = comboCount > 1 ? `+${pts} x${comboMult.toFixed(1)}` : `+${pts}`;
+        spawnFloatText(f.x, f.y - f.size, comboLabel);
 
         player.size += f.size * CFG.GROWTH_RATE;
         checkLevelUp();
 
         fishes[i] = fishes[fishes.length - 1];
         fishes.pop();
-      } else if (f.size > player.size * CFG.DEATH_RATIO) {
+      } else if (f.size > player.size * CFG.DEATH_RATIO && invincibleTimer <= 0) {
         player.alive = false;
         spawnEatParticles(player.x, player.y, PLAYER_COLOR);
         deathShake = CFG.DEATH_SHAKE_MAX;
@@ -673,6 +721,7 @@ function checkLevelUp() {
     leveled = true;
   }
   if (leveled) {
+    invincibleTimer = CFG.INVINCIBLE_DURATION;
     spawnParticles(player.x, player.y, [118, 255, 3],
       CFG.LEVEL_UP_PARTICLES, CFG.LEVEL_UP_SPEED_MAX,
       CFG.LEVEL_UP_DECAY_MIN, CFG.LEVEL_UP_DECAY_MAX,
@@ -682,15 +731,18 @@ function checkLevelUp() {
 
 // ── 生成鱼 ──
 function spawnAIFish() {
-  if (fishes.length >= MAX_AI_FISH) return;
+  if (fishes.length >= currentMaxFish) return;
 
   let minSize = Math.max(CFG.FISH_SIZE_MIN, player.size * CFG.SPAWN_MIN_MULT);
   let maxSize = player.size * CFG.SPAWN_MAX_MULT;
+  const bigBonus = difficultyLevel * CFG.DIFFICULTY_BIG_MULT;
+  const smallChance = Math.max(0.1, CFG.SPAWN_SMALL_CHANCE - bigBonus);
+  const medChance = Math.max(smallChance + 0.1, CFG.SPAWN_MED_CHANCE - bigBonus * 0.5);
   const r = Math.random();
   let size;
-  if (r < CFG.SPAWN_SMALL_CHANCE) {
+  if (r < smallChance) {
     size = rand(minSize, player.size * CFG.SPAWN_SMALL_MAX);
-  } else if (r < CFG.SPAWN_MED_CHANCE) {
+  } else if (r < medChance) {
     size = rand(player.size * CFG.SPAWN_SMALL_MAX, player.size * CFG.SPAWN_MED_MAX);
   } else {
     size = rand(player.size * CFG.SPAWN_MED_MAX, maxSize);
@@ -708,9 +760,12 @@ function spawnAIFish() {
   else { x = rand(0, W); y = H + margin; }
 
   const f = createFish(x, y, size, color, false);
+  const speedBonus = 1 + difficultyLevel * CFG.DIFFICULTY_SPEED_MULT;
   const cx = W / 2 + rand(-W * 0.3, W * 0.3);
   const cy = H / 2 + rand(-H * 0.3, H * 0.3);
   const a = Math.atan2(cy - y, cx - x);
+  f.baseSpeed *= speedBonus;
+  f.speed = f.baseSpeed;
   f.vx = Math.cos(a) * f.baseSpeed;
   f.vy = Math.sin(a) * f.baseSpeed;
   fishes.push(f);
@@ -803,7 +858,7 @@ function update(dt) {
 
   gameTime += dt;
 
-  if (loopTimestamp - lastSpawn > SPAWN_INTERVAL) {
+  if (loopTimestamp - lastSpawn > currentSpawnInterval) {
     spawnAIFish();
     lastSpawn = loopTimestamp;
   }
@@ -832,6 +887,20 @@ function update(dt) {
   updateParticles(ds);
   updateFloatTexts(ds);
   updateHUD();
+
+  // Combo decay
+  if (comboTimer > 0) {
+    comboTimer -= dt;
+    if (comboTimer <= 0) comboCount = 0;
+  }
+
+  // Difficulty ramp
+  if (gameTime - lastDifficultyTime > CFG.DIFFICULTY_INTERVAL) {
+    lastDifficultyTime = gameTime;
+    difficultyLevel++;
+    currentSpawnInterval = Math.max(300, SPAWN_INTERVAL * Math.pow(CFG.DIFFICULTY_SPAWN_RATE, difficultyLevel));
+    currentMaxFish = Math.min(CFG.DIFFICULTY_MAX_FISH, MAX_AI_FISH + difficultyLevel * 3);
+  }
 
   // Death transition
   if (deathTimer > 0) {
@@ -904,6 +973,12 @@ function initGame() {
   particles = [];
   floatTexts = [];
   deathFade = 0; deathShake = 0; deathTimer = 0;
+  dashTimer = 0; dashCooldown = 0;
+  invincibleTimer = 0;
+  comboCount = 0; comboTimer = 0;
+  difficultyLevel = 0; lastDifficultyTime = 0;
+  currentSpawnInterval = SPAWN_INTERVAL;
+  currentMaxFish = MAX_AI_FISH;
   for (let i = 0; i < CFG.BUBBLE_COUNT; i++) spawnBubble();
   lastSpawn = 0;
   $pauseOverlay.classList.remove('visible');
@@ -936,8 +1011,20 @@ window.addEventListener('keydown', e => {
       $pauseOverlay.classList.remove('visible');
     }
   }
+  if (e.code === 'Space' && dashCooldown <= 0 && gameRunning && !gameOver && !gamePaused) {
+    dashTimer = CFG.DASH_DURATION;
+    dashCooldown = CFG.DASH_COOLDOWN;
+    e.preventDefault();
+  }
 });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (dashCooldown <= 0 && gameRunning && !gameOver && !gamePaused) {
+    dashTimer = CFG.DASH_DURATION;
+    dashCooldown = CFG.DASH_COOLDOWN;
+  }
+});
 
 resize();
 mouseX = W / 2;
