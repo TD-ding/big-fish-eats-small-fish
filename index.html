@@ -78,7 +78,71 @@ const FISH_COLORS = [
 ];
 const PLAYER_COLOR = '#00e5ff';
 const MAX_AI_FISH = 35;
-const SPAWN_INTERVAL = 800; // ms
+const SPAWN_INTERVAL = 800;
+
+// ── 集中配置 ──
+const CFG = {
+  // 碰撞
+  EAT_RATIO: 0.9,
+  DEATH_RATIO: 1.1,
+  TOUCH_FACTOR: 0.75,
+  GROWTH_RATE: 0.08,
+  SCORE_MULT: 1.5,
+  // AI
+  FLEE_RANGE: 6,
+  CHASE_RANGE: 8,
+  FLEE_BOOST: 1.6,
+  CHASE_BOOST: 1.2,
+  FLEE_ACCEL: 0.08,
+  CHASE_ACCEL: 0.04,
+  AI_SIZE_RATIO: 0.85,
+  BOUNDARY_MARGIN: 3,
+  NUDGE_X: 0.05,
+  NUDGE_Y: 0.04,
+  TURN_MIN: 1500,
+  TURN_MAX: 4000,
+  TURN_FLIP_CHANCE: 0.3,
+  // 玩家
+  PLAYER_SPEED_BASE: 3.5,
+  PLAYER_SPEED_PER_SIZE: 0.01,
+  PLAYER_ACCEL_SCALE: 0.003,
+  PLAYER_ACCEL_MIN: 0.01,
+  PLAYER_ACCEL_MAX: 0.12,
+  PLAYER_TRACK_SCALE: 0.06,
+  PLAYER_BRAKE: 0.92,
+  // 危险提示
+  DANGER_RANGE: 8,
+  DANGER_CIRCLE: 1.4,
+  // 生成
+  SPAWN_MIN_MULT: 0.2,
+  SPAWN_MAX_MULT: 2.5,
+  SPAWN_SMALL_CHANCE: 0.55,
+  SPAWN_MED_CHANCE: 0.85,
+  SPAWN_SMALL_MAX: 0.7,
+  SPAWN_MED_MAX: 1.2,
+  FISH_SIZE_MIN: 8,
+  FISH_SIZE_MAX: 120,
+  SPAWN_MARGIN: 2,
+  OFFSCREEN_MARGIN: 5,
+  // 动画
+  TAIL_SPEED: 0.12,
+  TAIL_AMPLITUDE: 0.25,
+  LEVEL_UP_PARTICLES: 25,
+  BUBBLE_COUNT: 20,
+  INITIAL_FISH: 15,
+  // 物理
+  BASE_DT: 16.667,
+};
+
+// ── 缓存 DOM ──
+const $hudLevel = document.getElementById('hud-level');
+const $hudScore = document.getElementById('hud-score');
+const $hudSize = document.getElementById('hud-size');
+const $expBar = document.getElementById('exp-bar');
+const $overlay = document.getElementById('screen-overlay');
+const $subtitle = document.getElementById('overlay-subtitle');
+const $stats = document.getElementById('overlay-stats');
+const $btn = document.getElementById('overlay-btn');
 
 // ── 全局状态 ──
 const canvas = document.getElementById('gameCanvas');
@@ -90,6 +154,7 @@ let gameRunning, gameOver;
 let mouseX, mouseY;
 let lastSpawn = 0;
 let animFrame;
+let bgLightRays, bgSeaweed;
 
 // ── 工具函数 ──
 function rand(a, b) { return a + Math.random() * (b - a); }
@@ -109,6 +174,23 @@ function lighten(hex, amt) {
 }
 function darken(hex, amt) { return lighten(hex, -amt); }
 
+// ── 背景预计算 ──
+function initBackground() {
+  bgLightRays = [];
+  for (let i = 0; i < 5; i++) {
+    bgLightRays.push({ x: W * (0.15 + i * 0.18), w: rand(60, 120) });
+  }
+  bgSeaweed = [];
+  for (let i = 0; i < 8; i++) {
+    bgSeaweed.push({
+      baseX: W * (0.08 + i * 0.12),
+      height: rand(60, 140),
+      green: 80 + i * 10,
+      lineW: rand(3, 6),
+    });
+  }
+}
+
 // ── 鱼类 ──
 function createFish(x, y, size, color, isPlayer) {
   const speed = isPlayer ? 0 : rand(0.6, 2.2);
@@ -117,17 +199,17 @@ function createFish(x, y, size, color, isPlayer) {
     x, y, size, color, isPlayer,
     vx: dir * speed, vy: rand(-0.3, 0.3),
     speed, baseSpeed: speed,
-    dir, // 1=right, -1=left
+    dir,
     tailPhase: rand(0, Math.PI * 2),
     alive: true,
-    // AI
     turnTimer: rand(1000, 4000),
     turnAccum: 0,
     targetX: x, targetY: y,
   };
 }
 
-function drawFish(f) {
+function drawFish(f, ds) {
+  f.tailPhase += CFG.TAIL_SPEED * ds;
   const s = f.size;
   const bodyW = s * 2.2;
   const bodyH = s * 1.1;
@@ -136,9 +218,7 @@ function drawFish(f) {
   ctx.translate(f.x, f.y);
   ctx.scale(f.dir, 1);
 
-  // Tail wave
-  f.tailPhase += 0.12;
-  const tailSwing = Math.sin(f.tailPhase) * 0.25;
+  const tailSwing = Math.sin(f.tailPhase) * CFG.TAIL_AMPLITUDE;
 
   // Shadow
   ctx.fillStyle = 'rgba(0,0,0,0.15)';
@@ -216,17 +296,16 @@ function spawnBubble() {
   });
 }
 
-function drawBubbles() {
+function drawBubbles(ds) {
   for (const b of bubbles) {
-    b.y -= b.speed;
-    b.wobble += 0.02;
-    b.x += Math.sin(b.wobble) * 0.3;
+    b.y -= b.speed * ds;
+    b.wobble += 0.02 * ds;
+    b.x += Math.sin(b.wobble) * 0.3 * ds;
     if (b.y < -20) { b.y = H + 10; b.x = rand(0, W); }
     ctx.fillStyle = rgbStr(180, 220, 255, b.alpha);
     ctx.beginPath();
     ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
     ctx.fill();
-    // highlight
     ctx.fillStyle = rgbStr(255, 255, 255, b.alpha * 0.6);
     ctx.beginPath();
     ctx.arc(b.x - b.r * 0.3, b.y - b.r * 0.3, b.r * 0.3, 0, Math.PI * 2);
@@ -263,14 +342,15 @@ function drawParticles() {
 
 // ── AI 逻辑 ──
 function updateAI(f, dt) {
+  const ds = dt / CFG.BASE_DT;
   f.turnAccum += dt;
 
   // Flee from bigger fish (including player) that are close
   let fleeX = 0, fleeY = 0;
   let fleeing = false;
-  const fleeRange = f.size * 6;
+  const fleeRange = f.size * CFG.FLEE_RANGE;
 
-  if (player.alive && f.size < player.size * 0.85) {
+  if (player.alive && f.size < player.size * CFG.AI_SIZE_RATIO) {
     const d = dist(f, player);
     if (d < fleeRange) {
       fleeX += (f.x - player.x) / d;
@@ -282,10 +362,10 @@ function updateAI(f, dt) {
   // Chase smaller fish
   let chaseX = 0, chaseY = 0;
   let chasing = false;
-  const chaseRange = f.size * 8;
+  const chaseRange = f.size * CFG.CHASE_RANGE;
   for (const other of fishes) {
     if (other === f || !other.alive) continue;
-    if (other.size < f.size * 0.85) {
+    if (other.size < f.size * CFG.AI_SIZE_RATIO) {
       const d = dist(f, other);
       if (d < chaseRange && d > 0) {
         chaseX += (other.x - f.x) / d;
@@ -297,60 +377,63 @@ function updateAI(f, dt) {
 
   if (fleeing) {
     const mag = Math.hypot(fleeX, fleeY) || 1;
-    f.vx += (fleeX / mag) * 0.08;
-    f.vy += (fleeY / mag) * 0.08;
-    f.speed = f.baseSpeed * 1.6;
+    f.vx += (fleeX / mag) * CFG.FLEE_ACCEL * ds;
+    f.vy += (fleeY / mag) * CFG.FLEE_ACCEL * ds;
+    f.speed = f.baseSpeed * CFG.FLEE_BOOST;
   } else if (chasing) {
     const mag = Math.hypot(chaseX, chaseY) || 1;
-    f.vx += (chaseX / mag) * 0.04;
-    f.vy += (chaseY / mag) * 0.04;
-    f.speed = f.baseSpeed * 1.2;
+    f.vx += (chaseX / mag) * CFG.CHASE_ACCEL * ds;
+    f.vy += (chaseY / mag) * CFG.CHASE_ACCEL * ds;
+    f.speed = f.baseSpeed * CFG.CHASE_BOOST;
   } else {
-    f.speed = lerp(f.speed, f.baseSpeed, 0.02);
+    f.speed = lerp(f.speed, f.baseSpeed, 0.02 * ds);
   }
 
   // Periodic random direction change
   if (f.turnAccum > f.turnTimer) {
     f.turnAccum = 0;
-    f.turnTimer = rand(1500, 4000);
+    f.turnTimer = rand(CFG.TURN_MIN, CFG.TURN_MAX);
     f.vy = rand(-0.8, 0.8);
-    if (Math.random() < 0.3) f.vx = -f.vx; // flip horizontal
+    if (Math.random() < CFG.TURN_FLIP_CHANCE) f.vx = -f.vx;
   }
 
   // Boundary avoidance
-  const margin = f.size * 3;
-  if (f.x < margin) f.vx += 0.05;
-  if (f.x > W - margin) f.vx -= 0.05;
-  if (f.y < margin) f.vy += 0.04;
-  if (f.y > H - margin) f.vy -= 0.04;
+  const margin = f.size * CFG.BOUNDARY_MARGIN;
+  if (f.x < margin) f.vx += CFG.NUDGE_X * ds;
+  if (f.x > W - margin) f.vx -= CFG.NUDGE_X * ds;
+  if (f.y < margin) f.vy += CFG.NUDGE_Y * ds;
+  if (f.y > H - margin) f.vy -= CFG.NUDGE_Y * ds;
 
   // Speed limit
   const spd = Math.hypot(f.vx, f.vy);
   const maxSpd = f.speed * 2;
   if (spd > maxSpd) { f.vx *= maxSpd / spd; f.vy *= maxSpd / spd; }
 
-  f.x += f.vx;
-  f.y += f.vy;
+  f.x += f.vx * ds;
+  f.y += f.vy * ds;
   f.dir = f.vx >= 0 ? 1 : -1;
 }
 
 // ── 玩家 ──
 function updatePlayer(dt) {
   if (!player.alive) return;
+  const ds = dt / CFG.BASE_DT;
   const dx = mouseX - player.x;
   const dy = mouseY - player.y;
   const d = Math.hypot(dx, dy);
   if (d > 2) {
-    const accel = clamp(d * 0.003, 0.01, 0.12);
-    const maxSpeed = 3.5 + player.size * 0.01;
-    player.vx = lerp(player.vx, (dx / d) * Math.min(d * 0.06, maxSpeed), accel);
-    player.vy = lerp(player.vy, (dy / d) * Math.min(d * 0.06, maxSpeed), accel);
+    const accel = clamp(d * CFG.PLAYER_ACCEL_SCALE, CFG.PLAYER_ACCEL_MIN, CFG.PLAYER_ACCEL_MAX) * ds;
+    const maxSpeed = CFG.PLAYER_SPEED_BASE + player.size * CFG.PLAYER_SPEED_PER_SIZE;
+    const targetVx = (dx / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
+    const targetVy = (dy / d) * Math.min(d * CFG.PLAYER_TRACK_SCALE, maxSpeed);
+    player.vx = lerp(player.vx, targetVx, accel);
+    player.vy = lerp(player.vy, targetVy, accel);
   } else {
-    player.vx *= 0.92;
-    player.vy *= 0.92;
+    player.vx *= Math.pow(CFG.PLAYER_BRAKE, ds);
+    player.vy *= Math.pow(CFG.PLAYER_BRAKE, ds);
   }
-  player.x += player.vx;
-  player.y += player.vy;
+  player.x += player.vx * ds;
+  player.y += player.vy * ds;
   player.x = clamp(player.x, player.size, W - player.size);
   player.y = clamp(player.y, player.size, H - player.size);
   player.dir = player.vx >= 0 ? 1 : -1;
@@ -364,24 +447,24 @@ function checkCollisions() {
     const f = fishes[i];
     if (!f.alive) continue;
     const d = dist(player, f);
-    const touchDist = (player.size + f.size) * 0.75;
+    const touchDist = (player.size + f.size) * CFG.TOUCH_FACTOR;
 
     if (d < touchDist) {
-      if (f.size < player.size * 0.9) {
+      if (f.size < player.size * CFG.EAT_RATIO) {
         // Eat it
         f.alive = false;
         spawnEatParticles(f.x, f.y, f.color);
 
-        const pts = Math.ceil(f.size * 1.5);
+        const pts = Math.ceil(f.size * CFG.SCORE_MULT);
         score += pts;
         exp += pts;
 
         // Grow
-        player.size += f.size * 0.08;
+        player.size += f.size * CFG.GROWTH_RATE;
         checkLevelUp();
 
         fishes.splice(i, 1);
-      } else if (f.size > player.size * 1.1) {
+      } else if (f.size > player.size * CFG.DEATH_RATIO) {
         // Eaten by bigger fish
         player.alive = false;
         spawnEatParticles(player.x, player.y, PLAYER_COLOR);
@@ -393,13 +476,19 @@ function checkCollisions() {
   }
 }
 
+function getLevelThreshold(lv) {
+  return LEVEL_THRESHOLDS[lv] || (LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1] + (lv - LEVEL_THRESHOLDS.length + 1) * 3000);
+}
+
 function checkLevelUp() {
-  const threshold = LEVEL_THRESHOLDS[level] || (LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1] + (level - LEVEL_THRESHOLDS.length + 1) * 3000);
-  if (exp >= threshold) {
-    exp -= threshold;
+  let leveled = false;
+  while (exp >= getLevelThreshold(level)) {
+    exp -= getLevelThreshold(level);
     level++;
-    // Level up visual burst
-    for (let i = 0; i < 25; i++) {
+    leveled = true;
+  }
+  if (leveled) {
+    for (let i = 0; i < CFG.LEVEL_UP_PARTICLES; i++) {
       const angle = rand(0, Math.PI * 2);
       const sp = rand(2, 5);
       particles.push({
@@ -415,34 +504,30 @@ function checkLevelUp() {
 function spawnAIFish() {
   if (fishes.length >= MAX_AI_FISH) return;
 
-  // Size distribution based on player size
-  let minSize = Math.max(8, player.size * 0.2);
-  let maxSize = player.size * 2.5;
-  // Bias toward smaller fish
+  let minSize = Math.max(CFG.FISH_SIZE_MIN, player.size * CFG.SPAWN_MIN_MULT);
+  let maxSize = player.size * CFG.SPAWN_MAX_MULT;
   const r = Math.random();
   let size;
-  if (r < 0.55) {
-    size = rand(minSize, player.size * 0.7);
-  } else if (r < 0.85) {
-    size = rand(player.size * 0.7, player.size * 1.2);
+  if (r < CFG.SPAWN_SMALL_CHANCE) {
+    size = rand(minSize, player.size * CFG.SPAWN_SMALL_MAX);
+  } else if (r < CFG.SPAWN_MED_CHANCE) {
+    size = rand(player.size * CFG.SPAWN_SMALL_MAX, player.size * CFG.SPAWN_MED_MAX);
   } else {
-    size = rand(player.size * 1.2, maxSize);
+    size = rand(player.size * CFG.SPAWN_MED_MAX, maxSize);
   }
-  size = clamp(size, 8, 120);
+  size = clamp(size, CFG.FISH_SIZE_MIN, CFG.FISH_SIZE_MAX);
 
   const color = FISH_COLORS[randInt(0, FISH_COLORS.length - 1)];
 
-  // Spawn from edges
   let x, y;
   const side = randInt(0, 3);
-  const margin = size * 2;
-  if (side === 0) { x = -margin; y = rand(0, H); }       // left
-  else if (side === 1) { x = W + margin; y = rand(0, H); } // right
-  else if (side === 2) { x = rand(0, W); y = -margin; }   // top
-  else { x = rand(0, W); y = H + margin; }                // bottom
+  const margin = size * CFG.SPAWN_MARGIN;
+  if (side === 0) { x = -margin; y = rand(0, H); }
+  else if (side === 1) { x = W + margin; y = rand(0, H); }
+  else if (side === 2) { x = rand(0, W); y = -margin; }
+  else { x = rand(0, W); y = H + margin; }
 
   const f = createFish(x, y, size, color, false);
-  // Initial velocity toward center
   const cx = W / 2 + rand(-W * 0.3, W * 0.3);
   const cy = H / 2 + rand(-H * 0.3, H * 0.3);
   const a = Math.atan2(cy - y, cx - x);
@@ -461,39 +546,35 @@ function drawBackground() {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
 
-  // Light rays
+  // Light rays (pre-calculated positions/widths)
   ctx.save();
   ctx.globalAlpha = 0.04;
-  for (let i = 0; i < 5; i++) {
-    const x = W * (0.15 + i * 0.18);
-    const w = rand(60, 120);
+  for (const ray of bgLightRays) {
     ctx.fillStyle = '#4dc9f6';
     ctx.beginPath();
-    ctx.moveTo(x - w / 2, 0);
-    ctx.lineTo(x + w / 2, 0);
-    ctx.lineTo(x + w * 1.5, H);
-    ctx.lineTo(x - w, H);
+    ctx.moveTo(ray.x - ray.w / 2, 0);
+    ctx.lineTo(ray.x + ray.w / 2, 0);
+    ctx.lineTo(ray.x + ray.w * 1.5, H);
+    ctx.lineTo(ray.x - ray.w, H);
     ctx.closePath();
     ctx.fill();
   }
   ctx.restore();
 
-  // Seaweed
+  // Seaweed (pre-calculated positions/heights/widths)
   ctx.save();
   const t = Date.now() * 0.001;
-  for (let i = 0; i < 8; i++) {
-    const baseX = W * (0.08 + i * 0.12);
-    const baseY = H;
-    const h = rand(60, 140);
-    ctx.strokeStyle = `rgba(20,${80 + i * 10},40,0.4)`;
-    ctx.lineWidth = rand(3, 6);
+  for (let i = 0; i < bgSeaweed.length; i++) {
+    const sw = bgSeaweed[i];
+    ctx.strokeStyle = `rgba(20,${sw.green},40,0.4)`;
+    ctx.lineWidth = sw.lineW;
     ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(baseX, baseY);
+    ctx.moveTo(sw.baseX, H);
     for (let j = 0; j < 5; j++) {
-      const py = baseY - h * (j / 5);
+      const py = H - sw.height * (j / 5);
       const sway = Math.sin(t + i + j * 0.5) * (8 + j * 2);
-      ctx.lineTo(baseX + sway, py);
+      ctx.lineTo(sw.baseX + sway, py);
     }
     ctx.stroke();
   }
@@ -511,15 +592,15 @@ function drawBackground() {
 function drawDangerIndicators() {
   if (!player.alive) return;
   for (const f of fishes) {
-    if (!f.alive || f.size <= player.size * 1.1) continue;
+    if (!f.alive || f.size <= player.size * CFG.DEATH_RATIO) continue;
     const d = dist(player, f);
-    if (d < player.size * 8) {
-      const alpha = clamp(1 - d / (player.size * 8), 0, 0.6);
+    if (d < player.size * CFG.DANGER_RANGE) {
+      const alpha = clamp(1 - d / (player.size * CFG.DANGER_RANGE), 0, 0.6);
       ctx.strokeStyle = `rgba(255,60,60,${alpha})`;
       ctx.lineWidth = 2;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.arc(f.x, f.y, f.size * 1.4, 0, Math.PI * 2);
+      ctx.arc(f.x, f.y, f.size * CFG.DANGER_CIRCLE, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -528,24 +609,24 @@ function drawDangerIndicators() {
 
 // ── HUD ──
 function updateHUD() {
-  document.getElementById('hud-level').textContent = level;
-  document.getElementById('hud-score').textContent = score;
-  document.getElementById('hud-size').textContent = Math.round(player.size);
+  $hudLevel.textContent = level;
+  $hudScore.textContent = score;
+  $hudSize.textContent = Math.round(player.size);
 
-  const curThreshold = LEVEL_THRESHOLDS[level - 1] || 0;
-  const nextThreshold = LEVEL_THRESHOLDS[level] || (curThreshold + 3000);
-  const progress = (exp - curThreshold) / (nextThreshold - curThreshold) * 100;
-  document.getElementById('exp-bar').style.width = clamp(progress, 0, 100) + '%';
+  const curThreshold = getLevelThreshold(level - 1);
+  const nextThreshold = getLevelThreshold(level);
+  const range = nextThreshold - curThreshold;
+  const progress = range > 0 ? ((exp - curThreshold) / range) * 100 : 100;
+  $expBar.style.width = clamp(progress, 0, 100) + '%';
 }
 
 // ── 游戏结束 ──
 function showGameOver() {
-  const overlay = document.getElementById('screen-overlay');
-  overlay.classList.remove('hidden');
-  document.getElementById('overlay-subtitle').textContent = '游戏结束';
-  document.getElementById('overlay-stats').innerHTML =
+  $overlay.classList.remove('hidden');
+  $subtitle.textContent = '游戏结束';
+  $stats.innerHTML =
     `最终分数: <b>${score}</b><br>达到等级: <b>${level}</b><br>最终体型: <b>${Math.round(player.size)}</b><br>存活时间: <b>${Math.floor(gameTime / 1000)}秒</b>`;
-  document.getElementById('overlay-btn').textContent = '再来一局';
+  $btn.textContent = '再来一局';
 }
 
 // ── 主循环 ──
@@ -554,6 +635,7 @@ function gameLoop(timestamp) {
   animFrame = requestAnimationFrame(gameLoop);
   const dt = Math.min(timestamp - lastTime, 50);
   lastTime = timestamp;
+  const ds = dt / CFG.BASE_DT;
 
   if (gameRunning && !gameOver) {
     gameTime += dt;
@@ -572,7 +654,7 @@ function gameLoop(timestamp) {
     for (let i = fishes.length - 1; i >= 0; i--) {
       const f = fishes[i];
       if (!f.alive) { fishes.splice(i, 1); continue; }
-      const margin = f.size * 5;
+      const margin = f.size * CFG.OFFSCREEN_MARGIN;
       if (f.x < -margin || f.x > W + margin || f.y < -margin || f.y > H + margin) {
         fishes.splice(i, 1);
       }
@@ -583,13 +665,13 @@ function gameLoop(timestamp) {
 
   // Draw
   drawBackground();
-  drawBubbles();
+  drawBubbles(ds);
 
   // Draw AI fish sorted by size (small first)
   const sortedFish = [...fishes].sort((a, b) => a.size - b.size);
-  for (const f of sortedFish) drawFish(f);
+  for (const f of sortedFish) drawFish(f, ds);
 
-  if (player.alive) drawFish(player);
+  if (player.alive) drawFish(player, ds);
 
   drawDangerIndicators();
   drawParticles();
@@ -599,6 +681,7 @@ function gameLoop(timestamp) {
 function resize() {
   W = canvas.width = window.innerWidth;
   H = canvas.height = window.innerHeight;
+  initBackground();
 }
 
 function initGame() {
@@ -609,14 +692,14 @@ function initGame() {
   fishes = [];
   bubbles = [];
   particles = [];
-  for (let i = 0; i < 20; i++) spawnBubble();
+  for (let i = 0; i < CFG.BUBBLE_COUNT; i++) spawnBubble();
   lastSpawn = 0;
 }
 
 function startGame() {
   initGame();
   gameRunning = true;
-  document.getElementById('screen-overlay').classList.add('hidden');
+  $overlay.classList.add('hidden');
 }
 
 window.addEventListener('resize', resize);
@@ -637,7 +720,7 @@ mouseY = H / 2;
 initGame();
 
 // Spawn some initial fish
-for (let i = 0; i < 15; i++) spawnAIFish();
+for (let i = 0; i < CFG.INITIAL_FISH; i++) spawnAIFish();
 
 gameRunning = false;
 requestAnimationFrame(gameLoop);
